@@ -99,12 +99,17 @@ def _bounded_chunks(stream, expected_size, code):
         raise FoundryError(code, "Artifact size changed during bounded reading.")
 
 
-def _hash_artifact(path, expected_size, code="artifact_changed"):
+def _hash_open_artifact(stream, expected_size, code="artifact_changed"):
+    stream.seek(0)
     checksum = hashlib.sha256()
-    with plain_path(path).open("rb") as stream:
-        for chunk in _bounded_chunks(stream, expected_size, code):
-            checksum.update(chunk)
+    for chunk in _bounded_chunks(stream, expected_size, code):
+        checksum.update(chunk)
     return checksum.hexdigest()
+
+
+def _hash_artifact(path, expected_size, code="artifact_changed"):
+    with plain_path(path).open("rb") as stream:
+        return _hash_open_artifact(stream, expected_size, code)
 
 
 def _copy_artifact(source, target, expected_size):
@@ -262,23 +267,69 @@ def inspect_artifact(path):
     return _inspect_artifact(path)[0]
 
 
+def _regular_artifact(info):
+    return stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _artifact_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _artifact_version(info):
+    # ctime may have different meanings across Windows stat/fstat APIs.
+    return _artifact_identity(info), info.st_ctime_ns
+
+
 def _inspect_artifact(path, script_inspector=None):
-    details = None
     path = plain_path(path)
-    if not safe_relative(path.name) or not path.is_file() or path.suffix.lower() not in (".package", ".ts4script"):
+    suffix = path.suffix.lower()
+    if not safe_relative(path.name) or suffix not in (".package", ".ts4script"):
         raise FoundryError("unsupported_artifact", "Only regular .package and .ts4script files are accepted.")
-    size = path.stat().st_size
+    try:
+        selected = path.lstat()
+    except FileNotFoundError as exc:
+        raise FoundryError("unsupported_artifact", "Only regular .package and .ts4script files are accepted.") from exc
+    if not _regular_artifact(selected):
+        raise FoundryError("unsupported_artifact", "Only regular .package and .ts4script files are accepted.")
+    size = selected.st_size
     if not 4 <= size <= MAX_ARTIFACT:
         raise FoundryError("artifact_size", "Artifact is empty, truncated, or larger than 512 MiB.")
-    before = _hash_artifact(path, size)
-    if path.suffix.lower() == ".package":
-        with path.open("rb") as stream:
-            if stream.read(4) != b"DBPF":
-                raise FoundryError("invalid_package", "Package does not have a DBPF signature.")
+
+    def artifact_open(source, flags):
+        # Reject leaf symlink substitution when supported, and do not block on
+        # a FIFO before the descriptor can be compared to the selected file.
+        return os.open(source, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    try:
+        with open(path, "rb", opener=artifact_open) as stream:
+            opened = os.fstat(stream.fileno())
+            if not _regular_artifact(opened) or _artifact_identity(opened) != _artifact_identity(selected):
+                raise FoundryError("artifact_changed", "Source changed before inspection; no artifact was accepted.")
+            # Hash the same descriptor before and after validation, never a
+            # namesake reopened between the two hashes. No hostile-FS guarantee.
+            before = _hash_open_artifact(stream, size)
+            inspection, details = _inspect_open_artifact(stream, suffix, size, script_inspector)
+            if (_hash_open_artifact(stream, size) != before
+                    or _artifact_version(os.fstat(stream.fileno())) != _artifact_version(opened)):
+                raise FoundryError("artifact_changed", "Source changed during inspection; no artifact was accepted.")
+        after = path.lstat()
+        if not _regular_artifact(after) or _artifact_version(after) != _artifact_version(selected):
+            raise FoundryError("artifact_changed", "Source changed during inspection; no artifact was accepted.")
+    except OSError as exc:
+        raise FoundryError("artifact_changed", "Source could not be read as the selected file; no artifact was accepted.") from exc
+    return {"name": path.name, "source": str(path), "bytes": size, "sha256": before, **inspection}, details
+
+
+def _inspect_open_artifact(stream, suffix, size, script_inspector):
+    details = None
+    stream.seek(0)
+    if suffix == ".package":
+        if stream.read(4) != b"DBPF":
+            raise FoundryError("invalid_package", "Package does not have a DBPF signature.")
         inspection = {"kind": "dbpf", "validation": "signature_only", "resources_validated": False}
     else:
         try:
-            with path.open("rb") as stream, zipfile.ZipFile(_script_archive_view(stream, size)) as archive:
+            with zipfile.ZipFile(_script_archive_view(stream, size)) as archive:
                 rows = archive.infolist()
                 if not 1 <= len(rows) <= MAX_SCRIPT_ENTRIES or sum(row.file_size for row in rows) > 256 * 1024 * 1024:
                     raise FoundryError("archive_bounds", "Script archive exceeds entry or expanded-size bounds.")
@@ -316,10 +367,7 @@ def _inspect_artifact(path, script_inspector=None):
                 inspection = {"kind": "ts4script_zip", "validation": "bounded_members_and_crc", "member_count": len(rows), "code_executed": False}
         except _SCRIPT_ZIP_ERRORS as exc:
             raise FoundryError("invalid_script_archive", "Unsupported or invalid script ZIP.") from exc
-    if _hash_artifact(path, size) != before or path.stat().st_size != size:
-        raise FoundryError("artifact_changed", "Source changed during inspection; no artifact was accepted.")
-    return {"name": path.name, "source": str(path), "bytes": size, "sha256": before, **inspection}, details
-
+    return inspection, details
 
 def _inventory_files(directory):
     """Bound enumeration before allocation, descent, or artifact inspection.

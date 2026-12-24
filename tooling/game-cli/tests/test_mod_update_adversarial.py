@@ -13,7 +13,10 @@ import os
 from pathlib import Path
 import stat
 import struct
+import subprocess
+import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -516,22 +519,81 @@ class ModUpdateAdversarialTests(unittest.TestCase):
                             self.assertEqual(1, source.requests[-1])
 
     def test_inspection_growth_during_first_hash_refuses_at_declared_extent(self):
-        original_hash = mods._hash_artifact
+        original_hash = mods._hash_open_artifact
         expected = self.original[self.first]
         appended = b"ordinary concurrent update tail"
 
-        def grow(path, expected_size, code="artifact_changed"):
-            with self.first.open("ab") as stream:
-                stream.write(appended)
-            return original_hash(path, expected_size, code)
+        def grow(stream, expected_size, code="artifact_changed"):
+            with self.first.open("ab") as changed:
+                changed.write(appended)
+            return original_hash(stream, expected_size, code)
 
-        with mock.patch.object(mods, "_hash_artifact", side_effect=grow):
+        with mock.patch.object(mods, "_hash_open_artifact", side_effect=grow):
             with self.assertRaises(FoundryError) as caught:
                 mods.inspect_artifact(self.first)
         self.assertEqual("artifact_changed", caught.exception.code)
         self.assertEqual(expected + appended, self.first.read_bytes())
         self.assertEqual(self.original[self.second], self.second.read_bytes())
         self.assertEqual(self.original[self.script], self.script.read_bytes())
+
+    def test_signature_or_crc_cannot_be_borrowed_from_a_different_open_file(self):
+        for chosen, valid, failure_code in (
+            (self.root / "invalid.package", self.first, "invalid_package"),
+            (self.root / "invalid.ts4script", self.script, "invalid_script_archive"),
+        ):
+            with self.subTest(suffix=chosen.suffix):
+                original_valid = valid.read_bytes()
+                # Same-size invalid bytes. The previous implementation hashed
+                # these bytes twice but used the other handle for validation.
+                raw = b"NOPE" + b"X" * (len(original_valid) - 4)
+                chosen.write_bytes(raw)
+                real_open = open
+                opened = []
+                def substitute(path, *args, **kwargs):
+                    if Path(path) == chosen:
+                        opened.append(path)
+                        if len(opened) == 2:
+                            return real_open(valid, *args, **kwargs)
+                    return real_open(path, *args, **kwargs)
+                with mock.patch("builtins.open", side_effect=substitute), \
+                        mock.patch("io.open", side_effect=substitute):
+                    with self.assertRaises(FoundryError) as caught:
+                        mods.inspect_artifact(chosen)
+                self.assertEqual(failure_code, caught.exception.code)
+                self.assertEqual(1, len(opened))
+                self.assertEqual(raw, chosen.read_bytes())
+                self.assertEqual(original_valid, valid.read_bytes())
+                self.assertEqual(hashlib.sha256(original_valid).hexdigest(),
+                                 mods.inspect_artifact(valid)["sha256"])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK"), "POSIX FIFO required")
+    def test_artifact_replaced_by_fifo_never_waits_for_a_writer(self):
+        script = textwrap.dedent("""
+            import os, tempfile
+            from pathlib import Path
+            from unittest.mock import patch
+            from sims4foundry_cli import mods
+            from sims4foundry_cli.errors import FoundryError
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'fixture.package'
+                path.write_bytes(b'DBPFfixture-only')
+                real_open = open
+                def substitute(selected, *args, **kwargs):
+                    if Path(selected) == path:
+                        path.unlink()
+                        os.mkfifo(path)
+                    return real_open(selected, *args, **kwargs)
+                with patch('builtins.open', side_effect=substitute), patch('io.open', side_effect=substitute):
+                    try:
+                        mods.inspect_artifact(path)
+                    except FoundryError as error:
+                        assert error.code == 'artifact_changed', error
+                    else:
+                        raise AssertionError('substituted FIFO accepted')
+        """)
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_source_growth_after_preflight_writes_only_declared_bytes(self):
         manifest = self.manifest(("first.package",))
