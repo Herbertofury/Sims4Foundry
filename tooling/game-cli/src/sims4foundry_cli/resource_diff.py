@@ -7,6 +7,7 @@ stored hashes and lengths do not prove decoded equality or a safe update.
 
 import hashlib
 import json
+from operator import itemgetter
 
 from . import package_resources as packages
 from .errors import FoundryError
@@ -18,6 +19,8 @@ _SNAPSHOT_FIELDS = ("stored_bytes", "memory_bytes", "compression", "extended_com
                     "offset", "entry", "index_entry_offset", "index_entry_bytes")
 _METADATA_FIELDS = ("memory_bytes", "compression", "extended_compression", "committed")
 _LAYOUT_FIELDS = ("offset", "entry", "index_entry_offset", "index_entry_bytes")
+_METADATA_VALUES = itemgetter(*_METADATA_FIELDS)
+_LAYOUT_VALUES = itemgetter(*_LAYOUT_FIELDS)
 
 
 class _RangeCollector:
@@ -106,18 +109,22 @@ def compare_resources(before, after):
     removed = [{"tgi": key, **_snapshot(old_rows[key], checksums[0])} for key in sorted(old_keys - new_keys)]
     changed = []
     stored_count = metadata_count = layout_count = 0
-    for key in sorted(old_keys & new_keys):
-        left, right = _snapshot(old_rows[key], checksums[0]), _snapshot(new_rows[key], checksums[1])
-        stored = any(left[field] != right[field] for field in ("stored_bytes", "stored_sha256"))
-        metadata = any(left[field] != right[field] for field in _METADATA_FIELDS)
-        layout = any(left[field] != right[field] for field in _LAYOUT_FIELDS)
+    shared_keys = old_keys & new_keys
+    for key in sorted(shared_keys):
+        # Most keys are unchanged in ordinary update comparisons. Compare the
+        # verified parser rows directly; materialize snapshots only for output.
+        left, right = old_rows[key], new_rows[key]
+        stored = left["stored_bytes"] != right["stored_bytes"] or checksums[0][key] != checksums[1][key]
+        metadata = _METADATA_VALUES(left) != _METADATA_VALUES(right)
+        layout = _LAYOUT_VALUES(left) != _LAYOUT_VALUES(right)
         stored_count += stored
         metadata_count += metadata
         layout_count += layout
         if stored or metadata or layout:
             changed.append({"tgi": key, "stored_bytes_changed": stored, "metadata_changed": metadata,
-                            "layout_changed": layout, "before": left, "after": right})
-    shared = len(old_keys & new_keys)
+                            "layout_changed": layout, "before": _snapshot(left, checksums[0]),
+                            "after": _snapshot(right, checksums[1])})
+    shared = len(shared_keys)
     result = {
         "ok": True, "schema": 1, "kind": "foundry_package_resource_diff",
         "before": {field: old[field] for field in _SOURCE_FIELDS},
