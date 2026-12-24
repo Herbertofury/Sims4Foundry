@@ -547,11 +547,27 @@ class ResourceDiffTests(unittest.TestCase):
         self.before.write_bytes(raw)
         self.after.write_bytes(raw)
         # Overlap-audit combined caps are deliberately not version-diff caps.
-        with mock.patch.object(resources, "MAX_AUDIT_ENTRIES", 0), mock.patch.object(resources, "MAX_AUDIT_BYTES", 0):
+        with mock.patch.object(resources, "MAX_AUDIT_ENTRIES", 0), mock.patch.object(resources, "MAX_AUDIT_BYTES", 0), \
+                mock.patch.object(diff, "_snapshot", wraps=diff._snapshot) as snapshot:
             report = self.compare()
+        snapshot.assert_not_called()
         self.assertEqual(8192, report["unchanged_count"])
         self.assertEqual([], report["changed"])
         self.assertLess(len(json.dumps(report, indent=2)), 10000)
+
+    def test_sparse_maximum_comparison_materializes_only_changed_rows(self):
+        self.before.write_bytes(package([entry((1, 2, n), body=b"a") for n in range(8192)]))
+        self.after.write_bytes(package([entry((1, 2, n), body=b"b" if n == 7 else b"a",
+                                             committed=0 if n == 10 else 1) for n in range(8192)]))
+        with mock.patch.object(diff, "_snapshot", wraps=diff._snapshot) as snapshot:
+            report = self.compare()
+        self.assertEqual(4, snapshot.call_count)
+        self.assertEqual((8192, 8190, 2, 1, 1, 0), tuple(report[k] for k in
+                         ("shared_count", "unchanged_count", "changed_count",
+                          "stored_bytes_changed_count", "metadata_changed_count", "layout_changed_count")))
+        self.assertTrue(report["changed"][0]["stored_bytes_changed"])
+        self.assertTrue(report["changed"][1]["metadata_changed"])
+        self.assertFalse(report["compatibility_verified"])
 
     def test_maximum_changed_input_refuses_only_at_complete_json_bound(self):
         self.before.write_bytes(package([entry((1, 2, n), body=b"a") for n in range(8192)]))
