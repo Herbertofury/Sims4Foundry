@@ -244,6 +244,55 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(1, result["stopped_at_step"])
         self.assertEqual(1, self.session.load()["revision"])
 
+    def test_workflow_stops_on_real_reconciled_non_dispatch_receipt(self):
+        value = {"schema": 1, "name": "reconciled test", "backend": "simulation", "steps": [
+            {"operation": "game.launch", "arguments": {}},
+            {"operation": "game.new", "arguments": {}},
+            {"operation": "game.new", "arguments": {}}]}
+        original_execute = Session.execute
+        calls = []
+        failed_receipts = []
+
+        def interrupted_execute(session, plan_id, expected_sha256):
+            calls.append(plan_id)
+            if len(calls) != 2:
+                return original_execute(session, plan_id, expected_sha256)
+            # Model a second actor closing an interrupted, non-dispatched
+            # intent before the workflow observes its terminal replay receipt.
+            previous_fault = session.fault
+            def fail(point):
+                if point == "intent_persisted":
+                    raise RuntimeError("synthetic interruption before dispatch")
+            session.fault = fail
+            try:
+                with self.assertRaisesRegex(RuntimeError, "synthetic interruption"):
+                    original_execute(session, plan_id, expected_sha256)
+            finally:
+                session.fault = previous_fault
+            closed = session.reconcile(plan_id)
+            self.assertEqual("not_dispatched", closed["outcome"])
+            receipt = original_execute(session, plan_id, expected_sha256)
+            self.assertFalse(receipt["ok"])
+            self.assertTrue(receipt["replayed_result"])
+            failed_receipts.append(receipt)
+            return receipt
+
+        with mock.patch.object(Session, "execute", new=interrupted_execute):
+            result = run(value, self.root)
+        self.assertFalse(result["ok"])
+        self.assertEqual(1, result["stopped_at_step"])
+        self.assertEqual("not_dispatched", result["error"]["code"])
+        self.assertEqual(failed_receipts[0], result["step_result"])
+        self.assertEqual(1, len(result["completed_steps"]))
+        self.assertEqual(calls[0], result["completed_steps"][0]["operation_id"])
+        self.assertEqual(2, len(calls))
+        self.assertEqual(2, len(list((self.root / "plans").iterdir())))
+        self.assertFalse((self.root / "operations" / calls[1] / "dispatch_started.json").exists())
+        self.assertEqual(1, self.session.load()["revision"])
+        self.assertEqual("main_menu", self.session.load()["mode"])
+        self.assertEqual([], self.session.status()["pending_operations"])
+        self.assertFalse(result["real_game_evidence"])
+
     def test_real_workflow_refused(self):
         self.assert_code("live_backend_unqualified", lambda: validate({"schema": 1, "name": "bad", "backend": "windows", "steps": []}))
 

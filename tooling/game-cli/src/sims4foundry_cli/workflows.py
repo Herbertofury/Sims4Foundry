@@ -28,7 +28,19 @@ def run(value, directory):
     for index, step in enumerate(value["steps"]):
         try:
             plan = session.plan(step["operation"], step["arguments"])["plan"]
-            results.append(session.execute(plan["plan_id"], plan["plan_sha256"]))
+            receipt = session.execute(plan["plan_id"], plan["plan_sha256"])
+            if receipt["ok"] is not True:
+                # A reconciled, durably non-dispatched intent is terminal but
+                # unsuccessful. Do not treat it as a completed workflow step.
+                code = ("not_dispatched" if receipt["outcome"] == "not_dispatched"
+                        else "unverified_step")
+                error = FoundryError(code, "Workflow step did not produce a verified simulation result.",
+                                     operation_id=receipt["operation_id"])
+                return {"ok": False, "simulation": True, "stopped_at_step": index,
+                        "completed_steps": results, "error": error.as_dict(),
+                        "step_result": receipt, "real_game_evidence": False,
+                        "message": "Stopped at the first failure. No previous or uncertain action was replayed."}
+            results.append(receipt)
         except FoundryError as exc:
             return {"ok": False, "simulation": True, "stopped_at_step": index,
                     "completed_steps": results, "error": exc.as_dict(), "real_game_evidence": False,
