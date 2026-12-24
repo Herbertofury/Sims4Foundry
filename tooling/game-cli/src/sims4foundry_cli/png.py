@@ -4,6 +4,8 @@ CRC and decompression validation establish image integrity, not freshness,
 nonblank content, correct surface, or any semantic gameplay result.
 """
 import hashlib
+import os
+import stat
 import struct
 import zlib
 from .errors import FoundryError
@@ -12,12 +14,50 @@ from .io import plain_path
 MAX_BYTES = 128 * 1024 * 1024
 
 
-def inspect_png_evidence(path):
+def _regular_capture(info):
+    return (stat.S_ISREG(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & 0x400))
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _version(info):
+    # Compare ctime only across the same stat/fstat API on Windows.
+    return _identity(info), info.st_ctime_ns
+
+
+def _read_capture(path):
     path = plain_path(path)
-    if not 57 <= path.stat().st_size <= MAX_BYTES:
-        raise FoundryError("capture_invalid", "Capture is truncated or exceeds the image bound.")
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_BYTES + 1)
+    before = path.lstat()
+    if not _regular_capture(before) or not 57 <= before.st_size <= MAX_BYTES:
+        raise FoundryError("capture_invalid", "Capture must be a bounded regular non-reparse file.")
+
+    def capture_open(selected, flags):
+        # Prevent a FIFO substituted after lstat from blocking before fstat.
+        return os.open(selected, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+    try:
+        with open(path, "rb", opener=capture_open) as stream:
+            opened = os.fstat(stream.fileno())
+            if not _regular_capture(opened) or _identity(opened) != _identity(before):
+                raise FoundryError("capture_changed", "Capture changed before reading the selected image.")
+            raw = stream.read(MAX_BYTES + 1)
+            if len(raw) != before.st_size or _version(os.fstat(stream.fileno())) != _version(opened):
+                raise FoundryError("capture_changed", "Capture changed while reading the selected image.")
+        after = path.lstat()
+        if not _regular_capture(after) or _version(after) != _version(before):
+            raise FoundryError("capture_changed", "Capture changed after reading the selected image.")
+    except OSError as exc:
+        raise FoundryError("capture_changed", "Capture could not be read as the selected regular file.") from exc
+    return raw
+
+
+def inspect_png_evidence(path):
+    # Evidence describes the same selected descriptor and validated bytes.
+    # This is not a guarantee against arbitrary hostile filesystem mutation.
+    raw = _read_capture(path)
     if len(raw) > MAX_BYTES or raw[:8] != b"\x89PNG\r\n\x1a\n":
         raise FoundryError("capture_invalid", "Capture is not a bounded PNG.")
     offset = 8
