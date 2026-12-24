@@ -17,7 +17,7 @@ class HashRegularInputTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def test_directory_refused_before_open(self):
-        with patch.object(Path, 'open', side_effect=AssertionError('must not open')):
+        with patch.object(io, 'open', side_effect=AssertionError('must not open'), create=True):
             with self.assertRaises(FoundryError) as error:
                 io.sha256(self.root)
         self.assertEqual(error.exception.code, 'invalid_hash_file')
@@ -26,7 +26,7 @@ class HashRegularInputTests(unittest.TestCase):
     def test_fifo_refused_before_potentially_blocking_open(self):
         path = self.root / 'input.json'
         os.mkfifo(path)
-        with patch.object(Path, 'open', side_effect=AssertionError('would block')):
+        with patch.object(io, 'open', side_effect=AssertionError('would block'), create=True):
             with self.assertRaises(FoundryError) as error:
                 io.sha256(path)
         self.assertEqual(error.exception.code, 'invalid_hash_file')

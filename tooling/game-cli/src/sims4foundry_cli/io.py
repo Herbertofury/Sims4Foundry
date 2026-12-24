@@ -76,13 +76,46 @@ def loads(raw):
         raise FoundryError("invalid_json", "Expected bounded strict JSON.") from exc
 
 
-def read_json(path):
+def _regular_input(info):
+    return (stat.S_ISREG(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & 0x400))
+
+
+def _input_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _input_open(path, flags):
+    # A FIFO or symlink substituted after the pathname check must not block
+    # or redirect a regular-file reader before the descriptor validation.
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+
+@contextmanager
+def _selected_regular_input(path, code, label):
     path = plain_path(path)
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise FoundryError("invalid_json_file", "JSON input must be a regular file, not a stream or device.")
-    with path.open("rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise FoundryError("invalid_json_file", "Opened JSON input is not a regular file.")
+    selected = path.lstat()
+    if not _regular_input(selected):
+        raise FoundryError(code, f"{label} input must be a regular file, not a stream or device.")
+    try:
+        stream = open(path, "rb", opener=_input_open)
+    except OSError as exc:
+        raise FoundryError(code, f"Could not open the selected regular {label} input.") from exc
+    with stream:
+        try:
+            opened = os.fstat(stream.fileno())
+            current = path.lstat()
+        except OSError as exc:
+            raise FoundryError(code, f"Could not verify the selected regular {label} input.") from exc
+        if (not _regular_input(opened) or not _regular_input(current)
+                or _input_identity(opened) != _input_identity(selected)
+                or _input_identity(current) != _input_identity(opened)):
+            raise FoundryError(code, f"Opened {label} input does not match the selected regular file.")
+        yield stream
+
+
+def read_json(path):
+    with _selected_regular_input(path, "invalid_json_file", "JSON") as stream:
         return loads(stream.read(MAX_JSON + 1))
 
 
@@ -96,12 +129,7 @@ def digest(value):
 
 
 def sha256(path):
-    path = plain_path(path)
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise FoundryError("invalid_hash_file", "Hash input must be a regular file, not a stream or device.")
-    with path.open("rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise FoundryError("invalid_hash_file", "Opened hash input is not a regular file.")
+    with _selected_regular_input(path, "invalid_hash_file", "Hash") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
