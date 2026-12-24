@@ -51,7 +51,7 @@ class Operation:
                 raise FoundryError("invalid_argument", "Semantic argument failed its type/range check.", argument=key, expected=kind)
 
     def public(self, backend, source_details=False):
-        result = {"operation": self.name, "allowed_states": self.states, "arguments": self.arguments,
+        result = {"operation": self.name, "allowed_states": self.states, "arguments": dict(self.arguments),
                 "effect": self.effect, "destructive": self.destructive,
                 "availability": "simulation_only" if backend == "simulation" else "unqualified",
                 "live_qualified": False,
